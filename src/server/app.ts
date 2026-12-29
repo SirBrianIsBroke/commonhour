@@ -8,46 +8,55 @@ import { z } from 'zod';
 import { briefSchema, planMeeting } from './planner.js';
 import { ProposalStore, DomainError } from './store.js';
 import { calendar } from './calendar.js';
+function readSession(cookie?: string) {
+  const entries = cookie
+    ?.split(';')
+    .map((part) => part.trim())
+    .filter((part) => part.startsWith('chsession='));
+  if (!entries || entries.length !== 1) return;
+  const value = entries[0].slice('chsession='.length);
+  return /^[a-f0-9]{64}$/.test(value) ? value : undefined;
+}
+
 export async function createApp(store: ProposalStore, origin = 'http://127.0.0.1:5183') {
   const app = Fastify({ logger: false, bodyLimit: 20000 });
   await app.register(rateLimit, { max: 90, timeWindow: '1 minute' });
   const allowedOrigins = new Set([origin]);
   if (origin.startsWith('http://127.0.0.1:')) allowedOrigins.add('http://127.0.0.1:5184');
-  const owner = (cookie?: string) =>
-    cookie
-      ?.split(';')
-      .map((p) => p.trim())
-      .find((p) => p.startsWith('chsession='))
-      ?.slice(10);
   app.addHook('onRequest', async (request, reply) => {
     reply
       .header('X-Content-Type-Options', 'nosniff')
       .header('Referrer-Policy', 'no-referrer')
       .header('X-Frame-Options', 'DENY');
-    if (request.url.startsWith('/api/')) reply.header('Cache-Control', 'no-store');
+    if (!request.routeOptions.url?.startsWith('/api/')) return;
+    reply.header('Cache-Control', 'no-store');
+    reply.header('Cross-Origin-Resource-Policy', 'same-origin');
+    const originHeader = request.headers.origin;
+    const site = request.headers['sec-fetch-site'];
+    if (
+      (originHeader !== undefined && !allowedOrigins.has(originHeader)) ||
+      site === 'cross-site' ||
+      (site === 'same-site' && !originHeader)
+    ) {
+      return reply.code(403).send({ message: 'Use a same-origin request.' });
+    }
     if (request.method === 'POST') {
-      const source = request.headers.origin;
       if (
-        (source && !allowedOrigins.has(source)) ||
-        request.headers['sec-fetch-site'] === 'cross-site'
+        request.headers['content-type']?.split(';', 1)[0].trim().toLowerCase() !==
+        'application/json'
       )
-        return reply
-          .code(403)
-          .send({ message: 'This notebook does not accept cross-site changes.' });
-      if (!request.headers['content-type']?.startsWith('application/json'))
         return reply.code(415).send({ message: 'Send the planning brief as JSON.' });
     }
   });
   const requireOwner = (cookie?: string) => {
-    const key = owner(cookie);
-    if (!key || !/^[a-f0-9]{64}$/.test(key))
-      throw new DomainError(401, 'Open the notebook online before saving a proposal.');
+    const key = readSession(cookie);
+    if (!key) throw new DomainError(401, 'Open the notebook online before saving a proposal.');
     return key;
   };
   app.get('/api/health', async () => ({ ok: true }));
   app.get('/api/notebook', async (request, reply) => {
-    let key = owner(request.headers.cookie);
-    if (!key || !/^[a-f0-9]{64}$/.test(key)) {
+    let key = readSession(request.headers.cookie);
+    if (!key) {
       key = randomBytes(32).toString('hex');
       reply.header(
         'Set-Cookie',

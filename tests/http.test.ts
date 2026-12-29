@@ -114,4 +114,20 @@ describe('HTTP boundaries', () => {
       429,
     );
   });
+  it('protects notebook reads and ignores ambiguous cookies', async () => {
+    const cookie = await notebook();
+    const foreign = await app.inject({
+      url: '/api/notebook',
+      headers: { cookie, 'sec-fetch-site': 'same-site' },
+    });
+    expect(foreign.statusCode).toBe(403);
+    expect(foreign.headers['set-cookie']).toBeUndefined();
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/proposals',
+      headers: { cookie: `${cookie}; ${cookie}` },
+      payload: {},
+    });
+    expect(response.statusCode).toBe(401);
+  });
 });
